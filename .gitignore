@@ -1,0 +1,22 @@
+# Terraform
+**/.terraform/*
+*.tfstate
+*.tfstate.*
+*.tfplan
+tfplan
+plan.txt
+plan.log
+crash.log
+crash.*.log
+.terraformrc
+terraform.rc
+# Keep .terraform.lock.hcl and terraform.tfvars committed (no secrets in them).
+
+# Local database
+.env
+backups/
+
+# OS / editors
+.DS_Store
+.idea/
+.vscode/

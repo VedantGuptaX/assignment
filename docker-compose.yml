@@ -1,0 +1,62 @@
+name: hotel-db
+
+x-postgres-env: &postgres-env
+  POSTGRES_USER: ${POSTGRES_USER:-hotel}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-hotel_local_only}
+  POSTGRES_DB: ${POSTGRES_DB:-hotel}
+  TZ: UTC
+  PGTZ: UTC
+
+x-postgres-healthcheck: &postgres-healthcheck
+  # TCP, not the socket: during first-boot init the image runs a temporary
+  # socket-only server, which must not count as "ready".
+  test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+  interval: 2s
+  timeout: 3s
+  retries: 30
+  start_period: 5s
+
+services:
+  # Primary local database.
+  db:
+    image: ${POSTGRES_IMAGE:-postgres:16-alpine}
+    environment: *postgres-env
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck: *postgres-healthcheck
+    restart: unless-stopped
+
+  # One-shot job: applies db/migrations then db/seed (each file exactly once,
+  # tracked in schema_migrations), then exits 0.
+  migrate:
+    image: ${POSTGRES_IMAGE:-postgres:16-alpine}
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PGHOST: db
+      PGUSER: ${POSTGRES_USER:-hotel}
+      PGPASSWORD: ${POSTGRES_PASSWORD:-hotel_local_only}
+      PGDATABASE: ${POSTGRES_DB:-hotel}
+    volumes:
+      - ./db:/db:ro
+    entrypoint: ["/bin/sh", "/db/migrate.sh"]
+    restart: "no"
+
+  # Throwaway server used by scripts/restore.sh. Its data dir is tmpfs, so
+  # every restore lands in a brand-new, empty PostgreSQL instance.
+  # Not started by `docker compose up` (profile-gated).
+  db_restore:
+    image: ${POSTGRES_IMAGE:-postgres:16-alpine}
+    profiles: ["restore"]
+    environment: *postgres-env
+    ports:
+      - "${RESTORE_PORT:-5433}:5432"
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck: *postgres-healthcheck
+
+volumes:
+  pgdata:

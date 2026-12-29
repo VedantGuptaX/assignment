@@ -1,0 +1,165 @@
+name: terraform
+
+on:
+  pull_request:
+    paths:
+      - "infra/**"
+      - ".github/workflows/terraform.yml"
+  push:
+    branches: [main]
+    paths:
+      - "infra/**"
+      - ".github/workflows/terraform.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write # sticky plan comment
+  id-token: write # OIDC, only used when AWS_PLAN_ROLE_ARN is configured
+
+concurrency:
+  group: terraform-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TF_VERSION: "1.13.4"
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  fmt:
+    name: terraform fmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: terraform fmt -check
+        run: terraform fmt -check -recursive -diff infra
+
+  plan:
+    name: plan (${{ matrix.env }})
+    needs: fmt
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        env: [dev, prod]
+    defaults:
+      run:
+        working-directory: infra/envs/${{ matrix.env }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      # Real plan against AWS: set repository variable AWS_PLAN_ROLE_ARN to a
+      # read-only IAM role trusted for GitHub OIDC. Without it the workflow runs
+      # in plan-only mode (plan_only_override.tf: local state, mock credentials).
+      - name: Configure AWS credentials (OIDC)
+        if: vars.AWS_PLAN_ROLE_ARN != ''
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_PLAN_ROLE_ARN }}
+          aws-region: ap-south-1
+
+      - name: Use S3 remote backend
+        if: vars.AWS_PLAN_ROLE_ARN != ''
+        run: rm -f plan_only_override.tf
+
+      - name: terraform init
+        run: terraform init -no-color
+
+      - name: terraform validate
+        run: terraform validate -no-color
+
+      - name: terraform plan
+        id: plan
+        run: |
+          terraform plan -refresh=false -no-color -out=tfplan | tee plan.log
+          terraform show -no-color tfplan > plan.txt
+          echo "summary=$(grep -E '^(Plan:|No changes)' plan.log | tail -1)" >> "$GITHUB_OUTPUT"
+          if [[ -f plan_only_override.tf ]]; then
+            echo "mode=plan-only (mock credentials, no AWS API calls)" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=live (AWS via OIDC)" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish plan to job summary
+        run: |
+          {
+            echo "## Terraform plan: \`${{ matrix.env }}\`"
+            echo "**${{ steps.plan.outputs.summary }}**  _(mode: ${{ steps.plan.outputs.mode }})_"
+            echo
+            echo "<details><summary>Full plan</summary>"
+            echo
+            echo '```hcl'
+            head -c 60000 plan.txt
+            echo
+            echo '```'
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload plan artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfplan-${{ matrix.env }}
+          path: |
+            infra/envs/${{ matrix.env }}/plan.txt
+            infra/envs/${{ matrix.env }}/tfplan
+          retention-days: 14
+
+      - name: Comment plan on PR
+        if: github.event_name == 'pull_request'
+        # Fork PRs get a read-only token; the artifact + job summary still have the plan.
+        continue-on-error: true
+        uses: actions/github-script@v7
+        env:
+          ENV_NAME: ${{ matrix.env }}
+          SUMMARY: ${{ steps.plan.outputs.summary }}
+          MODE: ${{ steps.plan.outputs.mode }}
+        with:
+          script: |
+            const fs = require('fs');
+            const env = process.env.ENV_NAME;
+            const marker = `<!-- terraform-plan:${env} -->`;
+            const maxLen = 60000;
+            let plan = fs.readFileSync(`infra/envs/${env}/plan.txt`, 'utf8');
+            if (plan.length > maxLen) {
+              plan = plan.slice(0, maxLen) + '\n... (truncated, see the tfplan artifact)';
+            }
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const body = [
+              marker,
+              `### Terraform plan: \`${env}\``,
+              `**${process.env.SUMMARY}**  _(mode: ${process.env.MODE})_`,
+              '',
+              '<details><summary>Show plan</summary>',
+              '',
+              '```hcl',
+              plan,
+              '```',
+              '</details>',
+              '',
+              `[Workflow run](${runUrl}) · artifact \`tfplan-${env}\``,
+            ].join('\n');
+
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number });
+            const existing = comments.find(c => c.body && c.body.startsWith(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number, body });
+            }
